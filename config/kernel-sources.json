@@ -1,0 +1,23 @@
+{
+  "tgiraud2007-android15-6.6.144-marble": {
+    "branch": "seventeen",
+    "kernel": {
+      "repo": "tgiraud2007/android_kernel_xiaomi_sm8450-6.6",
+      "defconfig": "gki_defconfig",
+      "toolchain": "android-r510928",
+      "susfs_kernel_branch": "gki-android15-6.6",
+      "config_fragments": [
+        "vendor/xiaomi_GKI.config",
+        "vendor/marble_GKI.config"
+      ]
+    },
+    "modules": {
+      "repo": "tgiraud2007/android_kernel_xiaomi_sm8450-modules-6.6"
+    },
+    "devicetrees": {
+      "repo": "tgiraud2007/android_kernel_xiaomi_sm8450-devicetrees-6.6",
+      "target": "external/marble-devicetrees"
+    },
+    "status": "Linux 6.6.144 / Android 15 GKI source for marble (SM7475); build and device boot compatibility are not independently verified"
+  }
+}

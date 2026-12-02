@@ -1,0 +1,394 @@
+name: Build Marble Kernel
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  setup:
+    name: Generate build matrix
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.gen.outputs.matrix }}
+    steps:
+      - name: Checkout builder
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Generate build matrix
+        id: gen
+        env:
+          BUILD_ALL: "false"
+          BUILD_KERNELSU: "false"
+          BUILD_KERNELSU_NEXT: "true"
+          BUILD_SUKISU_ULTRA: "false"
+          BUILD_RESUKISU: "false"
+          ENABLE_SUSFS: "true"
+        run: |
+          matrix="$(bash scripts/generate-build-matrix.sh)"
+          echo "Generated matrix: ${matrix}"
+
+  build:
+    name: Build - ${{ matrix.label }}
+    needs: setup
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.setup.outputs.matrix) }}
+    permissions:
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      KERNEL_SOURCE: tgiraud2007-android15-6.6.144-marble
+      SOURCE_REF: ""
+      MANAGER: kernelsu-next
+      MANAGER_REF: ""
+      SUSFS_COMMIT_OVERRIDE: ""
+      NOMOUNT_REF_OVERRIDE: ""
+      ENABLE_SUSFS: "true"
+      ENABLE_NOMOUNT: "true"
+      BUILD_SCOPE: image-only
+      KERNEL_DIR: kernel-source
+      CCACHE_DIR: /home/runner/.ccache
+      USE_CCACHE: "true"
+      TOOLCHAIN: auto
+      LTO: thin
+      ANDROID_CLANG_510928_BIN: ${{ github.workspace }}/android-clang/clang-r510928/bin
+
+    steps:
+      - name: Checkout builder
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Resolve kernel source preset
+        id: kernel-source
+        run: bash scripts/resolve-kernel-source.sh
+
+      - name: Resolve toolchain
+        run: bash scripts/resolve-toolchain.sh
+
+      - name: Validate inputs
+        run: bash scripts/validate-inputs.sh
+
+      - name: Checkout kernel source
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          repository: ${{ steps.kernel-source.outputs.source_repo }}
+          ref: ${{ steps.kernel-source.outputs.source_ref }}
+          path: kernel-source
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout additional repos
+        run: |
+          count="${ADDITIONAL_CHECKOUT_COUNT:-0}"
+          if [[ "${count}" -eq 0 ]]; then
+            echo "No additional checkouts defined"
+            exit 0
+          fi
+          for i in $(seq 1 "${count}"); do
+            var_repo="ADDITIONAL_CHECKOUT_${i}_REPO"
+            var_ref="ADDITIONAL_CHECKOUT_${i}_REF"
+            var_target="ADDITIONAL_CHECKOUT_${i}_TARGET"
+            repo="${!var_repo}"
+            ref="${!var_ref}"
+            target="${!var_target}"
+            if [[ -z "${repo}" || -z "${target}" ]]; then
+              echo "::warning::Skipping checkout ${i}"
+              continue
+            fi
+            # Reject absolute paths and traversal before choosing a checkout root.
+            case "${target}" in
+              ""|/*|../*|*/../*|*/..|*//*)
+                echo "::error::Unsafe additional checkout target: ${target}"
+                exit 1
+                ;;
+            esac
+            # Repositories marked external/* are validation inputs and must stay
+            # outside the kernel checkout. Other auxiliary repos (e.g. modules)
+            # are placed below kernel-source as before.
+            case "${target}" in
+              external/*) dest="${target}" ;;
+              *) dest="kernel-source/${target}" ;;
+            esac
+            echo "Cloning ${repo}@${ref} -> ${dest}"
+            if [[ -e "${dest}" ]]; then
+              echo "::error::Additional checkout target already exists: ${dest}"
+              exit 1
+            fi
+            mkdir -p "$(dirname "${dest}")"
+            git clone --depth=1 -b "${ref}" "https://github.com/${repo}" "${dest}"
+          done
+
+      - name: Prepare Marble Device Tree and modules path
+        run: bash scripts/prepare-marble-devicetree.sh
+
+      - name: Validate Marble Device Tree checkout
+        run: bash scripts/validate-marble-devicetree.sh
+
+      - name: Validate kernel source profile
+        run: bash scripts/validate-kernel-source.sh
+
+      - name: Check disk space
+        id: disk-space
+        run: |
+          available_gib="$(df --output=avail -BG / | tail -n1 | tr -dc '0-9')"
+          echo "available_gib=${available_gib}" >> "$GITHUB_OUTPUT"
+          if (( available_gib < 40 )) || [[ "${LTO}" != "none" ]]; then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+              /usr/local/share/boost /usr/share/swift || true
+          else
+            sudo rm -rf /usr/share/dotnet /opt/ghc || true
+          fi
+          df -h /
+
+      - name: Setup swap for LTO
+        if: ${{ env.LTO != 'none' }}
+        run: |
+          # The old pierotofy/set-swap-space action recreated the swap file on /mnt
+          # (~14 GB free), so a 16 GB request failed with "No space left on device".
+          # Put the swap file on / instead, which has far more room after the cleanup
+          # in "Check disk space", and shrink it if / is short on space.
+          sudo swapoff -a || true
+          sudo rm -f /mnt/swapfile
+          avail_gb="$(df --output=avail -BG / | tail -n1 | tr -dc '0-9')"
+          size_gb=16
+          # keep at least 20 GiB free on / for sources and build output
+          if (( avail_gb - size_gb < 20 )); then
+            size_gb=$(( avail_gb - 20 ))
+          fi
+          if (( size_gb < 4 )); then
+            echo "::warning::Not enough free disk (${avail_gb} GiB) for a swap file; continuing without swap"
+          else
+            sudo fallocate -l "${size_gb}G" /swapfile
+            sudo chmod 600 /swapfile
+            sudo mkswap /swapfile
+            sudo swapon /swapfile
+            echo "Swap enabled: ${size_gb} GiB on /"
+          fi
+          swapon --show || true
+          free -h
+          df -h / /mnt || true
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache cpio curl flex git jq kmod libelf-dev \
+            libncurses-dev libssl-dev lld llvm clang file python3 python-is-python3 \
+            rsync unzip zip zstd
+
+      - name: Restore Android clang r510928 cache
+        if: ${{ env.TOOLCHAIN == 'android-r510928' }}
+        id: android-clang-510928-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: android-clang
+          key: marble-builder-clang-v1-${{ runner.os }}-${{ runner.arch }}-clang-r510928-62dc563
+
+      - name: Fetch Android clang r510928
+        if: ${{ env.TOOLCHAIN == 'android-r510928' }}
+        run: |
+          source config/marble.env
+          if [[ -x "${ANDROID_CLANG_510928_BIN}/clang" ]]; then
+            "${ANDROID_CLANG_510928_BIN}/clang" --version
+            exit 0
+          fi
+          toolchain_repo="${RUNNER_TEMP}/android-clang-r510928-repo"
+          for attempt in 1 2 3; do
+            rm -rf "${toolchain_repo}"
+            if git clone --filter=blob:none --no-checkout --depth=1 \
+              --branch "${ANDROID_CLANG_2024_REF}" "${ANDROID_CLANG_REPO}" "${toolchain_repo}"; then
+              break
+            fi
+            if (( attempt == 3 )); then
+              echo "::error::Failed to fetch Android Clang r510928"
+              exit 1
+            fi
+            sleep $((attempt * 10))
+          done
+          actual_commit="$(git -C "${toolchain_repo}" rev-parse HEAD)"
+          if [[ "${actual_commit}" != "${ANDROID_CLANG_510928_REF_COMMIT}" ]]; then
+            # The shallow clone only has the current branch tip. If the branch has
+            # moved on, fetch the pinned commit itself instead of failing.
+            echo "Branch tip ${actual_commit} differs from pinned commit; fetching ${ANDROID_CLANG_510928_REF_COMMIT}"
+            if ! git -C "${toolchain_repo}" fetch --filter=blob:none --depth=1 origin "${ANDROID_CLANG_510928_REF_COMMIT}"; then
+              echo "::error::Could not fetch pinned Android Clang commit ${ANDROID_CLANG_510928_REF_COMMIT} (branch tip is ${actual_commit})"
+              exit 1
+            fi
+            actual_commit="$(git -C "${toolchain_repo}" rev-parse FETCH_HEAD)"
+            if [[ "${actual_commit}" != "${ANDROID_CLANG_510928_REF_COMMIT}" ]]; then
+              echo "::error::Android Clang ref mismatch: expected ${ANDROID_CLANG_510928_REF_COMMIT}, got ${actual_commit}"
+              exit 1
+            fi
+          fi
+          if ! git -C "${toolchain_repo}" ls-tree --name-only "${actual_commit}" | grep -Fxq "${ANDROID_CLANG_510928_VERSION}"; then
+            echo "::error::${ANDROID_CLANG_510928_VERSION} is missing from ${ANDROID_CLANG_2024_REF}"
+            exit 1
+          fi
+          git -C "${toolchain_repo}" sparse-checkout set "${ANDROID_CLANG_510928_VERSION}"
+          git -C "${toolchain_repo}" checkout -q --detach "${actual_commit}"
+          mkdir -p android-clang
+          rm -rf "android-clang/${ANDROID_CLANG_510928_VERSION}"
+          mv "${toolchain_repo}/${ANDROID_CLANG_510928_VERSION}" android-clang/
+          rm -rf "${toolchain_repo}"
+          test -x "${ANDROID_CLANG_510928_BIN}/clang"
+          "${ANDROID_CLANG_510928_BIN}/clang" --version
+
+      - name: Select pinned Android clang r510928
+        run: |
+          source config/marble.env
+          active_bin="${ANDROID_CLANG_510928_BIN}"
+          test -x "${active_bin}/clang"
+          {
+            echo "ANDROID_CLANG_BIN=${active_bin}"
+            echo "ACTIVE_TOOLCHAIN_ID=android-r510928"
+            echo "ACTIVE_TOOLCHAIN_VERSION=${ANDROID_CLANG_510928_VERSION}"
+            echo "ACTIVE_TOOLCHAIN_COMMIT=${ANDROID_CLANG_510928_REF_COMMIT}"
+            echo "ACTIVE_TOOLCHAIN_DIGEST="
+          } >> "${GITHUB_ENV}"
+          "${active_bin}/clang" --version
+
+      - name: Resolve refs
+        run: bash scripts/resolve-refs.sh
+
+      - name: Generate ccache key
+        id: cache-context
+        if: ${{ env.USE_CCACHE == 'true' || env.LTO == 'thin' }}
+        run: |
+          source config/marble.env
+          source release/resolved-refs.env
+          config_hash="$(find scripts config ak3 -type f -print0 | sort -z | xargs -0 sha256sum | \
+            sha256sum | cut -d' ' -f1)"
+          toolchain_id="${ACTIVE_TOOLCHAIN_ID:-${TOOLCHAIN}}"
+          lto_mode="${LTO:-thin}"
+          kernel_id="${KERNEL_SOURCE:-unknown}"
+          base="marble-builder-ccache-v5-${RUNNER_OS}-${RUNNER_ARCH}-${toolchain_id}-lto${lto_mode}"
+          kernel_prefix="${base}-${kernel_id}"
+          source_prefix="${kernel_prefix}-${source_commit}"
+          manager_prefix="${source_prefix}-${MANAGER}"
+          key="${manager_prefix}-${manager_commit:-none}-${susfs_commit:-none}-${BUILD_SCOPE}-${config_hash}"
+          {
+            echo "key=${key}"
+            echo "base=${base}"
+            echo "kernel_prefix=${kernel_prefix}"
+            echo "source_prefix=${source_prefix}"
+            echo "manager_prefix=${manager_prefix}"
+            echo "lto_mode=${lto_mode}"
+            echo "thinlto_key=marble-builder-thinlto-v2-${RUNNER_OS}-${RUNNER_ARCH}-${toolchain_id}-${kernel_id}-${source_commit}-lto${lto_mode}"
+            echo "thinlto_prefix=marble-builder-thinlto-v2-${RUNNER_OS}-${RUNNER_ARCH}-${toolchain_id}-${kernel_id}-lto${lto_mode}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Restore ccache
+        id: ccache-restore
+        if: ${{ env.USE_CCACHE == 'true' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ steps.cache-context.outputs.key }}
+          restore-keys: |
+            ${{ steps.cache-context.outputs.manager_prefix }}-
+            ${{ steps.cache-context.outputs.source_prefix }}-
+            ${{ steps.cache-context.outputs.kernel_prefix }}-
+            ${{ steps.cache-context.outputs.base }}-
+
+      - name: Restore ThinLTO cache
+        id: thinlto-restore
+        if: ${{ env.LTO == 'thin' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /home/runner/.cache/thinlto
+          key: ${{ steps.cache-context.outputs.thinlto_key }}
+          restore-keys: |
+            ${{ steps.cache-context.outputs.thinlto_prefix }}-
+
+      - name: Apply manager
+        run: bash scripts/patch-manager.sh
+
+      - name: Read manager version
+        run: bash scripts/read-manager-version.sh
+
+      - name: Apply SUSFS
+        run: bash scripts/apply-susfs.sh
+
+      - name: Apply NoMount
+        run: bash scripts/apply-nomount.sh
+
+      - name: Build kernel
+        run: bash scripts/build-kernel.sh
+
+      - name: Package recovery-flashable AnyKernel3 ZIP
+        id: package
+        run: bash scripts/package-anykernel.sh
+
+      - name: Write build info
+        run: |
+          cp release/resolved-refs.env kernel-source/release/resolved-refs.env
+          {
+            echo "kernel_source=${KERNEL_SOURCE}"
+            echo "kernel_source_status=${KERNEL_SOURCE_STATUS:-not-independently-device-validated}"
+            echo "defconfig_mode=${DEFCONFIG_MODE:-}"
+            echo "defconfig=${DEFCONFIG:-}"
+            echo "base_defconfig=${BASE_DEFCONFIG:-}"
+            echo "config_fragments=${CONFIG_FRAGMENTS:-}"
+            echo "source_repo=${SOURCE_REPO}"
+            echo "source_ref=${SOURCE_REF}"
+            echo "source_commit=$(git -C kernel-source rev-parse HEAD)"
+            echo "workflow_run=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo "runner_image_os=${ImageOS:-unknown}"
+            echo "runner_image_version=${ImageVersion:-unknown}"
+            echo "android_clang_version=${ACTIVE_TOOLCHAIN_VERSION}"
+            echo "android_clang_commit=${ACTIVE_TOOLCHAIN_COMMIT}"
+            echo "toolchain=${TOOLCHAIN}"
+            echo "toolchain_digest=${ACTIVE_TOOLCHAIN_DIGEST}"
+            echo "lto=${LTO:-thin}"
+            echo "flash_scope=AnyKernel3 native write_boot (kernel Image only; preserve ROM vendor_boot/dtbo)"
+            echo "flashable_zip_created=true"
+            echo "device_tree_validation=ukee.dtb,marble-sm7475-pm8008-overlay.dtbo,ukee-marble-sm7475-pm8008-overlay.dtb (not flashed)"
+            echo "rom_brand_restriction=false"
+            echo "kernel_boot_compatibility=not-verified-by-CI"
+            echo "ccache_key=${{ steps.cache-context.outputs.key }}"
+            echo "ccache_hit=${{ steps.ccache-restore.outputs.cache-hit || 'false' }}"
+            echo "thinlto_cache_key=${{ steps.cache-context.outputs.thinlto_key }}"
+            echo "thinlto_cache_hit=${{ steps.thinlto-restore.outputs.cache-hit || 'false' }}"
+            echo "disk_available_before_build_gib=${{ steps.disk-space.outputs.available_gib }}"
+            cat kernel-source/release/resolved-refs.env
+          } > kernel-source/release/build-info.txt
+
+      - name: Audit flashable zip
+        run: bash scripts/audit-flashable-zip.sh
+
+      - name: Upload the single recovery-flashable ZIP
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: marble-6.6.144-kernelsu-next-susfs-nomount
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+          path: ${{ steps.package.outputs.zip_path }}
+
+      - name: Save ccache
+        if: ${{ always() && env.USE_CCACHE == 'true' && !cancelled() && steps.ccache-restore.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ steps.cache-context.outputs.key }}
+
+      - name: Save ThinLTO cache
+        if: ${{ always() && env.LTO == 'thin' && !cancelled() && steps.thinlto-restore.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /home/runner/.cache/thinlto
+          key: ${{ steps.cache-context.outputs.thinlto_key }}
+
